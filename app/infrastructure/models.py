@@ -19,6 +19,10 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.infrastructure.database import Base
 
+class OrigemMovimentacaoEstoque(str, Enum):
+    AUTOMATICA = "AUTOMATICA"
+    MANUAL = "MANUAL"
+
 class StatusPedido(str, Enum):
     AGUARDANDO_PAGAMENTO = "AGUARDANDO_PAGAMENTO"
     CONFIRMADO = "CONFIRMADO"
@@ -320,6 +324,15 @@ class MovimentacaoEstoque(Base):
         nullable=False,
     )
 
+    origem: Mapped[OrigemMovimentacaoEstoque] = mapped_column(
+        SAEnum(
+            OrigemMovimentacaoEstoque,
+            name="origem_movimentacao_estoque",
+            native_enum=False,
+        ),
+        nullable=False,
+    )
+
     quantidade: Mapped[int] = mapped_column(
         Integer,
         nullable=False,
@@ -358,6 +371,11 @@ class RegistroAuditoria(Base):
 
     usuario_id: Mapped[int | None] = mapped_column(
         ForeignKey("usuarios.id"),
+        nullable=True,
+    )
+
+    unidade_id: Mapped[int | None] = mapped_column(
+        ForeignKey("unidades.id"),
         nullable=True,
     )
 
