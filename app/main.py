@@ -14,6 +14,14 @@ from app.infrastructure.models import (
     StatusPedido,
     Unidade,
     Usuario,
+    EstoqueProdutoUnidade,
+    MovimentacaoEstoque,
+    OrigemMovimentacaoEstoque,
+    Pagamento,
+    PagamentoMockFixture,
+    ResultadoPagamentoMock,
+    StatusPagamento,
+    TipoMovimentacaoEstoque,
 )
 from app.infrastructure.security import create_access_token, verify_password
 
@@ -296,4 +304,334 @@ def criar_pedido(
             }
             for item in itens_validados
         ],
+    }
+
+@app.post(
+    "/unidades/{unidade_id}/pedidos/{pedido_id}/pagamentos",
+    status_code=201,
+)
+def processar_pagamento(
+    unidade_id: int,
+    pedido_id: int,
+    db: Session = Depends(get_db),
+    usuario_autorizado: Usuario = Depends(
+        exigir_perfil("GERENTE", "ATENDENTE")
+    ),
+):
+    pedido = db.get(Pedido, pedido_id)
+
+    if pedido is None or pedido.unidade_id != unidade_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Pedido nao encontrado nesta unidade.",
+        )
+
+    if pedido.status != StatusPedido.AGUARDANDO_PAGAMENTO:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="O pedido nao esta aguardando pagamento.",
+        )
+
+    itens = db.scalars(
+        select(ItemPedido).where(ItemPedido.pedido_id == pedido_id)
+    ).all()
+
+    if not itens:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="O pedido nao possui itens.",
+        )
+
+    pagamentos_existentes = db.scalars(
+        select(Pagamento).where(Pagamento.pedido_id == pedido_id)
+    ).all()
+    tentativa_numero = len(pagamentos_existentes) + 1
+
+    fixture = db.scalar(
+        select(PagamentoMockFixture).where(
+            PagamentoMockFixture.pedido_id == pedido_id,
+            PagamentoMockFixture.tentativa_numero == tentativa_numero,
+        )
+    )
+
+    quantidades_por_produto = {}
+    for item in itens:
+        quantidades_por_produto[item.produto_unidade_id] = (
+            quantidades_por_produto.get(item.produto_unidade_id, 0)
+            + item.quantidade
+        )
+
+    estoques = {}
+
+    for produto_unidade_id, quantidade_necessaria in (
+        quantidades_por_produto.items()
+    ):
+        estoque = db.scalar(
+            select(EstoqueProdutoUnidade).where(
+                EstoqueProdutoUnidade.produto_unidade_id
+                == produto_unidade_id
+            )
+        )
+
+        if estoque is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Nao ha estoque cadastrado para o produto "
+                    f"{produto_unidade_id}."
+                ),
+            )
+
+        disponivel = estoque.quantidade_fisica - estoque.quantidade_reservada
+
+        if disponivel < quantidade_necessaria:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Estoque insuficiente para o produto "
+                    f"{produto_unidade_id}."
+                ),
+            )
+
+        estoques[produto_unidade_id] = estoque
+
+    try:
+        for item in itens:
+            estoque = estoques[item.produto_unidade_id]
+            estoque.quantidade_reservada += item.quantidade
+
+            db.add(
+                MovimentacaoEstoque(
+                    produto_unidade_id=item.produto_unidade_id,
+                    tipo=TipoMovimentacaoEstoque.RESERVA,
+                    origem=OrigemMovimentacaoEstoque.AUTOMATICA,
+                    quantidade=item.quantidade,
+                    pedido_id=pedido_id,
+                    item_pedido_id=item.id,
+                )
+            )
+
+        resultado = (
+            fixture.resultado
+            if fixture is not None
+            else ResultadoPagamentoMock.APROVADO
+        )
+        status_pagamento = StatusPagamento(resultado.value)
+
+        pagamento = Pagamento(
+            pedido_id=pedido_id,
+            status=status_pagamento,
+            valor=pedido.total,
+            referencia_externa=(
+                f"MOCK-PEDIDO-{pedido_id}-TENTATIVA-{tentativa_numero}"
+            ),
+        )
+        db.add(pagamento)
+
+        if status_pagamento == StatusPagamento.APROVADO:
+            pedido.status = StatusPedido.CONFIRMADO
+        else:
+            for item in itens:
+                estoque = estoques[item.produto_unidade_id]
+                estoque.quantidade_reservada -= item.quantidade
+
+                db.add(
+                    MovimentacaoEstoque(
+                        produto_unidade_id=item.produto_unidade_id,
+                        tipo=TipoMovimentacaoEstoque.LIBERACAO_RESERVA,
+                        origem=OrigemMovimentacaoEstoque.AUTOMATICA,
+                        quantidade=item.quantidade,
+                        pedido_id=pedido_id,
+                        item_pedido_id=item.id,
+                    )
+                )
+
+        db.commit()
+        db.refresh(pagamento)
+        db.refresh(pedido)
+
+    except Exception:
+        db.rollback()
+        raise
+
+    return {
+        "pedido_id": pedido_id,
+        "tentativa_numero": tentativa_numero,
+        "pagamento_id": pagamento.id,
+        "status_pagamento": pagamento.status.value,
+        "status_pedido": pedido.status.value,
+        "valor": pagamento.valor,
+        "referencia_externa": pagamento.referencia_externa,
+    }
+
+@app.post("/unidades/{unidade_id}/pedidos/{pedido_id}/preparar")
+def iniciar_preparo(
+    unidade_id: int,
+    pedido_id: int,
+    db: Session = Depends(get_db),
+    usuario_autorizado: Usuario = Depends(
+        exigir_perfil("GERENTE", "COZINHA")
+    ),
+):
+    pedido = db.get(Pedido, pedido_id)
+
+    if pedido is None or pedido.unidade_id != unidade_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Pedido nao encontrado nesta unidade.",
+        )
+
+    if pedido.status != StatusPedido.CONFIRMADO:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Somente pedidos confirmados podem iniciar o preparo.",
+        )
+
+    pagamento_aprovado = db.scalar(
+        select(Pagamento).where(
+            Pagamento.pedido_id == pedido_id,
+            Pagamento.status == StatusPagamento.APROVADO,
+        )
+    )
+
+    if pagamento_aprovado is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="O pedido nao possui pagamento aprovado.",
+        )
+
+    itens = db.scalars(
+        select(ItemPedido).where(ItemPedido.pedido_id == pedido_id)
+    ).all()
+
+    if not itens:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="O pedido nao possui itens.",
+        )
+
+    quantidades_por_produto = {}
+    for item in itens:
+        quantidades_por_produto[item.produto_unidade_id] = (
+            quantidades_por_produto.get(item.produto_unidade_id, 0)
+            + item.quantidade
+        )
+
+    estoques = {}
+    for produto_unidade_id, quantidade_necessaria in (
+        quantidades_por_produto.items()
+    ):
+        estoque = db.scalar(
+            select(EstoqueProdutoUnidade).where(
+                EstoqueProdutoUnidade.produto_unidade_id
+                == produto_unidade_id
+            )
+        )
+
+        if estoque is None or estoque.quantidade_reservada < quantidade_necessaria:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"A reserva de estoque do produto "
+                    f"{produto_unidade_id} esta insuficiente."
+                ),
+            )
+
+        estoques[produto_unidade_id] = estoque
+
+    try:
+        for item in itens:
+            estoque = estoques[item.produto_unidade_id]
+            estoque.quantidade_fisica -= item.quantidade
+            estoque.quantidade_reservada -= item.quantidade
+
+            db.add(
+                MovimentacaoEstoque(
+                    produto_unidade_id=item.produto_unidade_id,
+                    tipo=TipoMovimentacaoEstoque.BAIXA_DEFINITIVA,
+                    origem=OrigemMovimentacaoEstoque.AUTOMATICA,
+                    quantidade=item.quantidade,
+                    pedido_id=pedido_id,
+                    item_pedido_id=item.id,
+                )
+            )
+
+        pedido.status = StatusPedido.EM_PREPARO
+        db.commit()
+        db.refresh(pedido)
+
+    except Exception:
+        db.rollback()
+        raise
+
+    return {
+        "pedido_id": pedido.id,
+        "status": pedido.status.value,
+        "mensagem": "Pedido encaminhado para preparo.",
+    }
+
+@app.post("/unidades/{unidade_id}/pedidos/{pedido_id}/pronto")
+def marcar_pedido_pronto(
+    unidade_id: int,
+    pedido_id: int,
+    db: Session = Depends(get_db),
+    usuario_autorizado: Usuario = Depends(
+        exigir_perfil("GERENTE", "COZINHA")
+    ),
+):
+    pedido = db.get(Pedido, pedido_id)
+
+    if pedido is None or pedido.unidade_id != unidade_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Pedido nao encontrado nesta unidade.",
+        )
+
+    if pedido.status != StatusPedido.EM_PREPARO:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Somente pedidos em preparo podem ser marcados como prontos.",
+        )
+
+    pedido.status = StatusPedido.PRONTO
+    db.commit()
+    db.refresh(pedido)
+
+    return {
+        "pedido_id": pedido.id,
+        "status": pedido.status.value,
+        "mensagem": "Pedido marcado como pronto.",
+    }
+
+@app.post("/unidades/{unidade_id}/pedidos/{pedido_id}/finalizar")
+def finalizar_pedido(
+    unidade_id: int,
+    pedido_id: int,
+    db: Session = Depends(get_db),
+    usuario_autorizado: Usuario = Depends(
+        exigir_perfil("GERENTE", "ATENDENTE")
+    ),
+):
+    pedido = db.get(Pedido, pedido_id)
+
+    if pedido is None or pedido.unidade_id != unidade_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Pedido nao encontrado nesta unidade.",
+        )
+
+    if pedido.status != StatusPedido.PRONTO:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Somente pedidos prontos podem ser finalizados.",
+        )
+
+    pedido.status = StatusPedido.FINALIZADO
+    db.commit()
+    db.refresh(pedido)
+
+    return {
+        "pedido_id": pedido.id,
+        "status": pedido.status.value,
+        "mensagem": "Pedido finalizado.",
     }

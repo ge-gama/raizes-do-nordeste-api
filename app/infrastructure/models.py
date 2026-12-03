@@ -44,6 +44,11 @@ class TipoMovimentacaoEstoque(Enum):
     BAIXA_DEFINITIVA = "BAIXA_DEFINITIVA"
     AJUSTE = "AJUSTE"
 
+class ResultadoPagamentoMock(str, Enum):
+    APROVADO = "APROVADO"
+    RECUSADO = "RECUSADO"
+    FALHA = "FALHA"
+
 
 class Unidade(Base):
     __tablename__ = "unidades"
@@ -296,6 +301,42 @@ class Pagamento(Base):
         DateTime(timezone=True),
         nullable=False,
         server_default=func.now(),
+    )
+
+class PagamentoMockFixture(Base):
+    __tablename__ = "pagamentos_mock_fixtures"
+    __table_args__ = (
+        UniqueConstraint(
+            "pedido_id",
+            "tentativa_numero",
+            name="uq_pagamento_mock_fixture_pedido_tentativa",
+        ),
+        CheckConstraint(
+            "tentativa_numero > 0",
+            name="ck_pagamento_mock_fixture_tentativa_positiva",
+        ),
+        CheckConstraint(
+            "resultado IN ('APROVADO', 'RECUSADO', 'FALHA')",
+            name="ck_pagamento_mock_fixture_resultado_valido",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    pedido_id: Mapped[int] = mapped_column(
+        ForeignKey("pedidos.id"),
+        nullable=False,
+    )
+    tentativa_numero: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+    )
+    resultado: Mapped[ResultadoPagamentoMock] = mapped_column(
+        SAEnum(
+            ResultadoPagamentoMock,
+            name="status_pagamento_mock_fixture",
+            native_enum=False,
+        ),
+        nullable=False,
     )
 
 class MovimentacaoEstoque(Base):
