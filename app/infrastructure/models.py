@@ -36,6 +36,7 @@ class StatusPagamento(str, Enum):
     APROVADO = "APROVADO"
     RECUSADO = "RECUSADO"
     FALHA = "FALHA"
+    ESTORNADO = "ESTORNADO"
 
 class TipoMovimentacaoEstoque(Enum):
     ENTRADA = "ENTRADA"
