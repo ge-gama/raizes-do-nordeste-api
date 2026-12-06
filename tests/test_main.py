@@ -3,7 +3,8 @@ from fastapi.testclient import TestClient
 from decimal import Decimal
 
 from app.infrastructure.models import FuncionarioUnidade, Unidade, Usuario, EstoqueProdutoUnidade, Produto, \
-    ProdutoUnidade, ResultadoPagamentoMock, PagamentoMockFixture, Pedido, StatusPedido
+    ProdutoUnidade, ResultadoPagamentoMock, PagamentoMockFixture, Pedido, StatusPedido, RegistroAuditoria, \
+    Pagamento, StatusPagamento
 from app.infrastructure.security import create_access_token, decode_access_token, hash_password
 
 from app.main import app
@@ -1108,3 +1109,260 @@ def test_finalizar_pedido_pronto(
 
     banco_de_teste.refresh(pedido)
     assert pedido.status == StatusPedido.FINALIZADO
+
+def test_cancelar_pedido_sem_pagamento(
+    banco_de_teste,
+    monkeypatch,
+):
+    monkeypatch.setenv(
+        "JWT_SECRET_KEY",
+        "chave-temporaria-de-testes-com-mais-de-32-bytes",
+    )
+
+    atendente = Usuario(
+        nome="Atendente de Teste",
+        email="atendente.cancelamento@example.com",
+        senha_hash=hash_password("senha-de-teste"),
+        ativo=True,
+    )
+    unidade = Unidade(cidade="Natividade", uf="RJ")
+
+    banco_de_teste.add_all([atendente, unidade])
+    banco_de_teste.flush()
+
+    banco_de_teste.add(
+        FuncionarioUnidade(
+            usuario_id=atendente.id,
+            unidade_id=unidade.id,
+            perfil="ATENDENTE",
+        )
+    )
+
+    pedido = Pedido(
+        unidade_id=unidade.id,
+        canal_pedido="BALCAO",
+        modalidade="RETIRADA",
+        status=StatusPedido.AGUARDANDO_PAGAMENTO,
+        total=Decimal("12.50"),
+    )
+    banco_de_teste.add(pedido)
+    banco_de_teste.commit()
+
+    token = create_access_token(subject=str(atendente.id))
+    response = client.post(
+        f"/unidades/{unidade.id}/pedidos/{pedido.id}/cancelar",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["pedido_id"] == pedido.id
+    assert response.json()["status_pedido"] == "CANCELADO"
+    assert response.json()["status_pagamento"] is None
+
+    banco_de_teste.refresh(pedido)
+    assert pedido.status == StatusPedido.CANCELADO
+
+    auditoria = (
+        banco_de_teste.query(RegistroAuditoria)
+        .filter_by(
+            acao="CANCELAMENTO_PEDIDO",
+            entidade="Pedido",
+            entidade_id=str(pedido.id),
+        )
+        .one_or_none()
+    )
+    assert auditoria is not None
+    assert auditoria.usuario_id == atendente.id
+    assert auditoria.unidade_id == unidade.id
+
+def test_cancelar_pedido_pago_estorna_pagamento_e_libera_reserva(
+    banco_de_teste,
+    monkeypatch,
+):
+    monkeypatch.setenv(
+        "JWT_SECRET_KEY",
+        "chave-temporaria-de-testes-com-mais-de-32-bytes",
+    )
+
+    atendente = Usuario(
+        nome="Atendente de Teste",
+        email="atendente.cancelamento.pago@example.com",
+        senha_hash=hash_password("senha-de-teste"),
+        ativo=True,
+    )
+    unidade = Unidade(cidade="Natividade", uf="RJ")
+    produto = Produto(nome="Cuscuz", ativo=True)
+
+    banco_de_teste.add_all([atendente, unidade, produto])
+    banco_de_teste.flush()
+
+    banco_de_teste.add(
+        FuncionarioUnidade(
+            usuario_id=atendente.id,
+            unidade_id=unidade.id,
+            perfil="ATENDENTE",
+        )
+    )
+
+    produto_unidade = ProdutoUnidade(
+        produto_id=produto.id,
+        unidade_id=unidade.id,
+        preco=Decimal("12.50"),
+        status="ATIVO",
+    )
+    banco_de_teste.add(produto_unidade)
+    banco_de_teste.flush()
+
+    estoque = EstoqueProdutoUnidade(
+        produto_unidade_id=produto_unidade.id,
+        quantidade_fisica=5,
+        quantidade_reservada=0,
+    )
+    banco_de_teste.add(estoque)
+    banco_de_teste.commit()
+
+    token = create_access_token(subject=str(atendente.id))
+    headers = {"Authorization": f"Bearer {token}"}
+
+    resposta_pedido = client.post(
+        f"/unidades/{unidade.id}/pedidos",
+        headers=headers,
+        json={
+            "itens": [
+                {
+                    "produto_unidade_id": produto_unidade.id,
+                    "quantidade": 2,
+                }
+            ]
+        },
+    )
+    assert resposta_pedido.status_code == 201
+    pedido_id = resposta_pedido.json()["pedido_id"]
+
+    resposta_pagamento = client.post(
+        f"/unidades/{unidade.id}/pedidos/{pedido_id}/pagamentos",
+        headers=headers,
+    )
+    assert resposta_pagamento.status_code == 201
+    assert resposta_pagamento.json()["status_pagamento"] == "APROVADO"
+
+    banco_de_teste.refresh(estoque)
+    assert estoque.quantidade_reservada == 2
+
+    resposta_cancelamento = client.post(
+        f"/unidades/{unidade.id}/pedidos/{pedido_id}/cancelar",
+        headers=headers,
+    )
+
+    assert resposta_cancelamento.status_code == 200
+    assert resposta_cancelamento.json()["status_pedido"] == "CANCELADO"
+    assert resposta_cancelamento.json()["status_pagamento"] == "ESTORNADO"
+
+    banco_de_teste.refresh(estoque)
+    assert estoque.quantidade_fisica == 5
+    assert estoque.quantidade_reservada == 0
+
+    pagamento = (
+        banco_de_teste.query(Pagamento)
+        .filter_by(pedido_id=pedido_id)
+        .one()
+    )
+    assert pagamento.status == StatusPagamento.ESTORNADO
+
+def test_nao_permite_cancelar_pedido_pronto(
+    banco_de_teste,
+    monkeypatch,
+):
+    monkeypatch.setenv(
+        "JWT_SECRET_KEY",
+        "chave-temporaria-de-testes-com-mais-de-32-bytes",
+    )
+
+    atendente = Usuario(
+        nome="Atendente de Teste",
+        email="atendente.pedido.pronto@example.com",
+        senha_hash=hash_password("senha-de-teste"),
+        ativo=True,
+    )
+    unidade = Unidade(cidade="Natividade", uf="RJ")
+
+    banco_de_teste.add_all([atendente, unidade])
+    banco_de_teste.flush()
+
+    banco_de_teste.add(
+        FuncionarioUnidade(
+            usuario_id=atendente.id,
+            unidade_id=unidade.id,
+            perfil="ATENDENTE",
+        )
+    )
+
+    pedido = Pedido(
+        unidade_id=unidade.id,
+        canal_pedido="BALCAO",
+        modalidade="RETIRADA",
+        status=StatusPedido.PRONTO,
+        total=Decimal("12.50"),
+    )
+    banco_de_teste.add(pedido)
+    banco_de_teste.commit()
+
+    token = create_access_token(subject=str(atendente.id))
+    response = client.post(
+        f"/unidades/{unidade.id}/pedidos/{pedido.id}/cancelar",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 409
+
+    banco_de_teste.refresh(pedido)
+    assert pedido.status == StatusPedido.PRONTO
+
+def test_cancelar_pedido_confirmado_sem_pagamento_aprovado_retorna_409(
+    banco_de_teste,
+    monkeypatch,
+):
+    monkeypatch.setenv(
+        "JWT_SECRET_KEY",
+        "chave-temporaria-de-testes-com-mais-de-32-bytes",
+    )
+
+    atendente = Usuario(
+        nome="Atendente de Teste",
+        email="atendente.confirmado.sem.pagamento@example.com",
+        senha_hash=hash_password("senha-de-teste"),
+        ativo=True,
+    )
+    unidade = Unidade(cidade="Natividade", uf="RJ")
+
+    banco_de_teste.add_all([atendente, unidade])
+    banco_de_teste.flush()
+
+    banco_de_teste.add(
+        FuncionarioUnidade(
+            usuario_id=atendente.id,
+            unidade_id=unidade.id,
+            perfil="ATENDENTE",
+        )
+    )
+
+    pedido = Pedido(
+        unidade_id=unidade.id,
+        canal_pedido="BALCAO",
+        modalidade="RETIRADA",
+        status=StatusPedido.CONFIRMADO,
+        total=Decimal("12.50"),
+    )
+    banco_de_teste.add(pedido)
+    banco_de_teste.commit()
+
+    token = create_access_token(subject=str(atendente.id))
+    response = client.post(
+        f"/unidades/{unidade.id}/pedidos/{pedido.id}/cancelar",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 409
+
+    banco_de_teste.refresh(pedido)
+    assert pedido.status == StatusPedido.CONFIRMADO
