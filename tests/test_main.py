@@ -20,7 +20,7 @@ def test_rota_inicial_responde_com_sucesso():
     assert "mensagem" in response.json()
 
 def test_consultar_usuario_sem_token_retorna_401():
-    response = client.get("/auth/me")
+    response = client.get("/api/auth/me")
 
     assert response.status_code == 401
 
@@ -28,7 +28,7 @@ def test_consultar_usuario_com_token_invalido_retorna_401(monkeypatch):
     monkeypatch.setenv("JWT_SECRET_KEY", "chave-temporaria-de-testes-com-mais-de-32-bytes")
 
     response = client.get(
-        "/auth/me",
+        "/api/auth/me",
         headers={"Authorization": "Bearer token-invalido"},
     )
 
@@ -44,7 +44,7 @@ def test_token_criado_pode_ser_validado(monkeypatch):
 
 def test_login_com_usuario_inexistente_retorna_401():
     response = client.post(
-        "/auth/login",
+        "/api/auth/login",
         json={"email": "inexistente@example.com", "senha": "senha-incorreta"},
     )
 
@@ -52,7 +52,7 @@ def test_login_com_usuario_inexistente_retorna_401():
 
 def test_login_sem_senha_retorna_422():
     response = client.post(
-        "/auth/login",
+        "/api/auth/login",
         json={"email": "teste@example.com"},
     )
 
@@ -60,7 +60,7 @@ def test_login_sem_senha_retorna_422():
 
 def test_login_sem_email_retorna_422():
     response = client.post(
-        "/auth/login",
+        "/api/auth/login",
         json={"senha": "senha-incorreta"},
     )
 
@@ -74,7 +74,7 @@ def test_token_valido_de_usuario_inexistente_retorna_401(monkeypatch):
     token = create_access_token(subject="999999")
 
     response = client.get(
-        "/auth/me",
+        "/api/auth/me",
         headers={"Authorization": f"Bearer {token}"},
     )
 
@@ -99,7 +99,7 @@ def test_login_com_credenciais_validas_retorna_token(
     banco_de_teste.commit()
 
     response = client.post(
-        "/auth/login",
+        "/api/auth/login",
         json={"email": "teste@example.com", "senha": "senha-de-teste"},
     )
 
@@ -118,7 +118,7 @@ def test_login_com_usuario_inativo_retorna_401(banco_de_teste):
     banco_de_teste.commit()
 
     response = client.post(
-        "/auth/login",
+        "/api/auth/login",
         json={"email": "inativo@example.com", "senha": "senha-de-teste"},
     )
 
@@ -145,7 +145,7 @@ def test_consultar_usuario_atual_com_token_valido_retorna_dados(
 
     token = create_access_token(subject=str(usuario.id))
     response = client.get(
-        "/auth/me",
+        "/api/auth/me",
         headers={"Authorization": f"Bearer {token}"},
     )
 
@@ -177,7 +177,7 @@ def test_consultar_usuario_inativo_com_token_retorna_401(
 
     token = create_access_token(subject=str(usuario.id))
     response = client.get(
-        "/auth/me",
+        "/api/auth/me",
         headers={"Authorization": f"Bearer {token}"},
     )
 
@@ -213,7 +213,7 @@ def test_atendente_nao_pode_listar_funcionarios(
 
     token = create_access_token(subject=str(usuario.id))
     response = client.get(
-        f"/unidades/{unidade.id}/funcionarios",
+        f"/api/unidades/{unidade.id}/funcionarios",
         headers={"Authorization": f"Bearer {token}"},
     )
 
@@ -261,7 +261,7 @@ def test_gerente_pode_listar_funcionarios(
 
     token = create_access_token(subject=str(gerente.id))
     response = client.get(
-        f"/unidades/{unidade.id}/funcionarios",
+        f"/api/unidades/{unidade.id}/funcionarios",
         headers={"Authorization": f"Bearer {token}"},
     )
 
@@ -316,7 +316,7 @@ def test_gerente_nao_pode_listar_funcionarios_de_outra_unidade(
 
     token = create_access_token(subject=str(gerente.id))
     response = client.get(
-        f"/unidades/{outra_unidade.id}/funcionarios",
+        f"/api/unidades/{outra_unidade.id}/funcionarios",
         headers={"Authorization": f"Bearer {token}"},
     )
 
@@ -344,7 +344,7 @@ def test_usuario_sem_vinculo_nao_pode_listar_funcionarios(
 
     token = create_access_token(subject=str(usuario.id))
     response = client.get(
-        f"/unidades/{unidade.id}/funcionarios",
+        f"/api/unidades/{unidade.id}/funcionarios",
         headers={"Authorization": f"Bearer {token}"},
     )
 
@@ -399,7 +399,7 @@ def test_criar_pedido_valido_calcula_total_e_nao_reserva_estoque(
 
     token = create_access_token(subject=str(usuario.id))
     response = client.post(
-        f"/unidades/{unidade.id}/pedidos",
+        f"/api/unidades/{unidade.id}/pedidos",
         headers={"Authorization": f"Bearer {token}"},
         json={
             "itens": [
@@ -472,7 +472,7 @@ def test_criar_pedido_com_produto_de_outra_unidade_retorna_422(
 
     token = create_access_token(subject=str(usuario.id))
     response = client.post(
-        f"/unidades/{unidade_alvo.id}/pedidos",
+        f"/api/unidades/{unidade_alvo.id}/pedidos",
         headers={"Authorization": f"Bearer {token}"},
         json={
             "itens": [
@@ -535,7 +535,7 @@ def test_criar_pedido_com_estoque_insuficiente_retorna_409(
 
     token = create_access_token(subject=str(usuario.id))
     response = client.post(
-        f"/unidades/{unidade.id}/pedidos",
+        f"/api/unidades/{unidade.id}/pedidos",
         headers={"Authorization": f"Bearer {token}"},
         json={
             "itens": [
@@ -579,7 +579,7 @@ def test_criar_pedido_com_quantidade_zero_retorna_422(
 
     token = create_access_token(subject=str(usuario.id))
     response = client.post(
-        f"/unidades/{unidade.id}/pedidos",
+        f"/api/unidades/{unidade.id}/pedidos",
         headers={"Authorization": f"Bearer {token}"},
         json={
             "itens": [
@@ -633,7 +633,7 @@ def test_criar_pedido_com_produto_inativo_retorna_422(
 
     token = create_access_token(subject=str(usuario.id))
     response = client.post(
-        f"/unidades/{unidade.id}/pedidos",
+        f"/api/unidades/{unidade.id}/pedidos",
         headers={"Authorization": f"Bearer {token}"},
         json={
             "itens": [
@@ -697,7 +697,7 @@ def test_pagamento_aprovado_confirma_pedido_e_reserva_estoque(
     headers = {"Authorization": f"Bearer {token}"}
 
     resposta_pedido = client.post(
-        f"/unidades/{unidade.id}/pedidos",
+        f"/api/unidades/{unidade.id}/pedidos",
         headers=headers,
         json={
             "itens": [
@@ -712,7 +712,7 @@ def test_pagamento_aprovado_confirma_pedido_e_reserva_estoque(
     pedido_id = resposta_pedido.json()["pedido_id"]
 
     resposta_pagamento = client.post(
-        f"/unidades/{unidade.id}/pedidos/{pedido_id}/pagamentos",
+        f"/api/unidades/{unidade.id}/pedidos/{pedido_id}/pagamentos",
         headers=headers,
     )
 
@@ -775,7 +775,7 @@ def test_pagamento_recusado_libera_reserva(
     headers = {"Authorization": f"Bearer {token}"}
 
     resposta_pedido = client.post(
-        f"/unidades/{unidade.id}/pedidos",
+        f"/api/unidades/{unidade.id}/pedidos",
         headers=headers,
         json={
             "itens": [
@@ -799,7 +799,7 @@ def test_pagamento_recusado_libera_reserva(
     banco_de_teste.commit()
 
     resposta_pagamento = client.post(
-        f"/unidades/{unidade.id}/pedidos/{pedido_id}/pagamentos",
+        f"/api/unidades/{unidade.id}/pedidos/{pedido_id}/pagamentos",
         headers=headers,
     )
 
@@ -861,7 +861,7 @@ def test_pagamento_com_falha_libera_reserva(
     headers = {"Authorization": f"Bearer {token}"}
 
     resposta_pedido = client.post(
-        f"/unidades/{unidade.id}/pedidos",
+        f"/api/unidades/{unidade.id}/pedidos",
         headers=headers,
         json={
             "itens": [
@@ -885,7 +885,7 @@ def test_pagamento_com_falha_libera_reserva(
     banco_de_teste.commit()
 
     resposta_pagamento = client.post(
-        f"/unidades/{unidade.id}/pedidos/{pedido_id}/pagamentos",
+        f"/api/unidades/{unidade.id}/pedidos/{pedido_id}/pagamentos",
         headers=headers,
     )
 
@@ -967,7 +967,7 @@ def test_iniciar_preparo_baixa_estoque_e_limpa_reserva(
     }
 
     resposta_pedido = client.post(
-        f"/unidades/{unidade.id}/pedidos",
+        f"/api/unidades/{unidade.id}/pedidos",
         headers=headers_atendente,
         json={
             "itens": [
@@ -982,7 +982,7 @@ def test_iniciar_preparo_baixa_estoque_e_limpa_reserva(
     pedido_id = resposta_pedido.json()["pedido_id"]
 
     resposta_pagamento = client.post(
-        f"/unidades/{unidade.id}/pedidos/{pedido_id}/pagamentos",
+        f"/api/unidades/{unidade.id}/pedidos/{pedido_id}/pagamentos",
         headers=headers_atendente,
     )
     assert resposta_pagamento.status_code == 201
@@ -995,7 +995,7 @@ def test_iniciar_preparo_baixa_estoque_e_limpa_reserva(
     }
 
     resposta_preparo = client.post(
-        f"/unidades/{unidade.id}/pedidos/{pedido_id}/preparar",
+        f"/api/unidades/{unidade.id}/pedidos/{pedido_id}/preparar",
         headers=headers_cozinha,
     )
 
@@ -1046,7 +1046,7 @@ def test_marcar_pedido_em_preparo_como_pronto(
 
     token = create_access_token(subject=str(usuario_cozinha.id))
     response = client.post(
-        f"/unidades/{unidade.id}/pedidos/{pedido.id}/pronto",
+        f"/api/unidades/{unidade.id}/pedidos/{pedido.id}/pronto",
         headers={"Authorization": f"Bearer {token}"},
     )
 
@@ -1099,7 +1099,7 @@ def test_finalizar_pedido_pronto(
         subject=str(usuario_atendente.id)
     )
     response = client.post(
-        f"/unidades/{unidade.id}/pedidos/{pedido.id}/finalizar",
+        f"/api/unidades/{unidade.id}/pedidos/{pedido.id}/finalizar",
         headers={"Authorization": f"Bearer {token}"},
     )
 
@@ -1150,7 +1150,7 @@ def test_cancelar_pedido_sem_pagamento(
 
     token = create_access_token(subject=str(atendente.id))
     response = client.post(
-        f"/unidades/{unidade.id}/pedidos/{pedido.id}/cancelar",
+        f"/api/unidades/{unidade.id}/pedidos/{pedido.id}/cancelar",
         headers={"Authorization": f"Bearer {token}"},
     )
 
@@ -1225,7 +1225,7 @@ def test_cancelar_pedido_pago_estorna_pagamento_e_libera_reserva(
     headers = {"Authorization": f"Bearer {token}"}
 
     resposta_pedido = client.post(
-        f"/unidades/{unidade.id}/pedidos",
+        f"/api/unidades/{unidade.id}/pedidos",
         headers=headers,
         json={
             "itens": [
@@ -1240,7 +1240,7 @@ def test_cancelar_pedido_pago_estorna_pagamento_e_libera_reserva(
     pedido_id = resposta_pedido.json()["pedido_id"]
 
     resposta_pagamento = client.post(
-        f"/unidades/{unidade.id}/pedidos/{pedido_id}/pagamentos",
+        f"/api/unidades/{unidade.id}/pedidos/{pedido_id}/pagamentos",
         headers=headers,
     )
     assert resposta_pagamento.status_code == 201
@@ -1250,7 +1250,7 @@ def test_cancelar_pedido_pago_estorna_pagamento_e_libera_reserva(
     assert estoque.quantidade_reservada == 2
 
     resposta_cancelamento = client.post(
-        f"/unidades/{unidade.id}/pedidos/{pedido_id}/cancelar",
+        f"/api/unidades/{unidade.id}/pedidos/{pedido_id}/cancelar",
         headers=headers,
     )
 
@@ -1309,7 +1309,7 @@ def test_nao_permite_cancelar_pedido_pronto(
 
     token = create_access_token(subject=str(atendente.id))
     response = client.post(
-        f"/unidades/{unidade.id}/pedidos/{pedido.id}/cancelar",
+        f"/api/unidades/{unidade.id}/pedidos/{pedido.id}/cancelar",
         headers={"Authorization": f"Bearer {token}"},
     )
 
@@ -1358,7 +1358,7 @@ def test_cancelar_pedido_confirmado_sem_pagamento_aprovado_retorna_409(
 
     token = create_access_token(subject=str(atendente.id))
     response = client.post(
-        f"/unidades/{unidade.id}/pedidos/{pedido.id}/cancelar",
+        f"/api/unidades/{unidade.id}/pedidos/{pedido.id}/cancelar",
         headers={"Authorization": f"Bearer {token}"},
     )
 
