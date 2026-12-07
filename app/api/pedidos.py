@@ -1,5 +1,3 @@
-from decimal import Decimal
-
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
@@ -8,22 +6,34 @@ from sqlalchemy.orm import Session
 from app.api.auth import exigir_perfil
 from app.infrastructure.database import get_db
 from app.infrastructure.models import (
-    EstoqueProdutoUnidade,
-    ItemPedido,
     Pedido,
-    Produto,
-    ProdutoUnidade,
     StatusPedido,
-    Unidade,
     Usuario,
-    MovimentacaoEstoque,
-    OrigemMovimentacaoEstoque,
-    Pagamento,
-    PagamentoMockFixture,
-    ResultadoPagamentoMock,
-    StatusPagamento,
-    TipoMovimentacaoEstoque,
-    RegistroAuditoria,
+)
+
+from app.application.pedidos import (
+    EstoqueInsuficiente,
+    EstoqueNaoCadastrado,
+    ProdutoInativo,
+    ProdutoNaoPertenceUnidade,
+    UnidadeIndisponivel,
+    criar_pedido as criar_pedido_use_case,
+    EstoquePagamentoInsuficiente,
+    EstoquePagamentoNaoCadastrado,
+    PedidoNaoAguardandoPagamento,
+    PedidoPagamentoNaoEncontrado,
+    PedidoSemItens,
+    processar_pagamento as processar_pagamento_use_case,
+    PagamentoNaoAprovado,
+    PedidoNaoConfirmado,
+    PedidoPreparoNaoEncontrado,
+    PedidoPreparoSemItens,
+    ReservaEstoqueInsuficiente,
+    iniciar_preparo as iniciar_preparo_use_case,
+    ErroCancelamentoPedido,
+    PedidoCancelamentoNaoEncontrado,
+    cancelar_pedido as cancelar_pedido_use_case,
+    CanalPedidoInvalido,
 )
 
 
@@ -35,6 +45,7 @@ class ItemPedidoRequest(BaseModel):
     quantidade: int = Field(gt=0)
 
 class PedidoRequest(BaseModel):
+    canal_pedido: str = Field(alias="canalPedido")
     itens: list[ItemPedidoRequest] = Field(min_length=1)
 
 class CancelamentoResponse(BaseModel):
@@ -67,140 +78,32 @@ def criar_pedido(
         exigir_perfil("GERENTE", "ATENDENTE")
     ),
 ):
-    unidade = db.get(Unidade, unidade_id)
-
-    if unidade is None or unidade.status != "ATIVA":
+    try:
+        return criar_pedido_use_case(
+            db=db,
+            unidade_id=unidade_id,
+            canal_pedido=dados.canal_pedido,
+            itens=[
+                (item.produto_unidade_id, item.quantidade)
+                for item in dados.itens
+            ],
+        )
+    except UnidadeIndisponivel as erro:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="Unidade nao encontrada ou inativa.",
-        )
+            detail=str(erro),
+        ) from erro
+    except (CanalPedidoInvalido, ProdutoNaoPertenceUnidade, ProdutoInativo) as erro:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(erro),
+        ) from erro
+    except (EstoqueNaoCadastrado, EstoqueInsuficiente) as erro:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(erro),
+        ) from erro
 
-    itens_validados = []
-    quantidades_por_produto = {}
-    total = Decimal("0.00")
-
-    for item in dados.itens:
-        resultado = db.execute(
-            select(ProdutoUnidade, Produto)
-            .join(Produto, Produto.id == ProdutoUnidade.produto_id)
-            .where(
-                ProdutoUnidade.id == item.produto_unidade_id,
-                ProdutoUnidade.unidade_id == unidade_id,
-            )
-        ).first()
-
-        if resultado is None:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=(
-                    f"O produto vinculado {item.produto_unidade_id} "
-                    "nao pertence a esta unidade."
-                ),
-            )
-
-        produto_unidade, produto = resultado
-
-        if produto_unidade.status != "ATIVO" or not produto.ativo:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=f"O produto {produto.nome} nao esta ativo.",
-            )
-
-        quantidades_por_produto[item.produto_unidade_id] = (
-            quantidades_por_produto.get(item.produto_unidade_id, 0)
-            + item.quantidade
-        )
-
-        total += produto_unidade.preco * item.quantidade
-
-        itens_validados.append(
-            {
-                "produto_unidade": produto_unidade,
-                "produto": produto,
-                "quantidade": item.quantidade,
-            }
-        )
-
-    for produto_unidade_id, quantidade_necessaria in (
-        quantidades_por_produto.items()
-    ):
-        estoque = db.scalar(
-            select(EstoqueProdutoUnidade).where(
-                EstoqueProdutoUnidade.produto_unidade_id
-                == produto_unidade_id
-            )
-        )
-
-        if estoque is None:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=(
-                    f"Nao ha estoque cadastrado para o produto "
-                    f"{produto_unidade_id}."
-                ),
-            )
-
-        disponivel = (
-            estoque.quantidade_fisica - estoque.quantidade_reservada
-        )
-
-        if disponivel < quantidade_necessaria:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=(
-                    f"Estoque insuficiente para o produto "
-                    f"{produto_unidade_id}."
-                ),
-            )
-
-    pedido = Pedido(
-        unidade_id=unidade_id,
-        canal_pedido="BALCAO",
-        modalidade="RETIRADA",
-        status=StatusPedido.AGUARDANDO_PAGAMENTO,
-        total=total,
-    )
-
-    db.add(pedido)
-
-    try:
-        db.flush()
-
-        for item in itens_validados:
-            db.add(
-                ItemPedido(
-                    pedido_id=pedido.id,
-                    produto_unidade_id=item["produto_unidade"].id,
-                    nome_produto=item["produto"].nome,
-                    quantidade=item["quantidade"],
-                    preco_unitario=item["produto_unidade"].preco,
-                )
-            )
-
-        db.commit()
-        db.refresh(pedido)
-
-    except Exception:
-        db.rollback()
-        raise
-
-    return {
-        "pedido_id": pedido.id,
-        "unidade_id": unidade_id,
-        "canal_pedido": pedido.canal_pedido,
-        "modalidade": pedido.modalidade,
-        "status": pedido.status.value,
-        "total": pedido.total,
-        "itens": [
-            {
-                "produto_unidade_id": item["produto_unidade"].id,
-                "nome": item["produto"].nome,
-                "quantidade": item["quantidade"],
-                "preco_unitario": item["produto_unidade"].preco,
-            }
-            for item in itens_validados
-        ],
-    }
 
 @router.post(
     "/unidades/{unidade_id}/pedidos/{pedido_id}/pagamentos",
@@ -225,155 +128,27 @@ def processar_pagamento(
         exigir_perfil("GERENTE", "ATENDENTE")
     ),
 ):
-    pedido = db.get(Pedido, pedido_id)
-
-    if pedido is None or pedido.unidade_id != unidade_id:
+    try:
+        return processar_pagamento_use_case(
+            db=db,
+            unidade_id=unidade_id,
+            pedido_id=pedido_id,
+        )
+    except PedidoPagamentoNaoEncontrado as erro:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="Pedido nao encontrado nesta unidade.",
-        )
-
-    if pedido.status != StatusPedido.AGUARDANDO_PAGAMENTO:
+            detail=str(erro),
+        ) from erro
+    except (
+            PedidoNaoAguardandoPagamento,
+            PedidoSemItens,
+            EstoquePagamentoNaoCadastrado,
+            EstoquePagamentoInsuficiente,
+    ) as erro:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="O pedido nao esta aguardando pagamento.",
-        )
-
-    itens = db.scalars(
-        select(ItemPedido).where(ItemPedido.pedido_id == pedido_id)
-    ).all()
-
-    if not itens:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="O pedido nao possui itens.",
-        )
-
-    pagamentos_existentes = db.scalars(
-        select(Pagamento).where(Pagamento.pedido_id == pedido_id)
-    ).all()
-
-    tentativa_numero = len(pagamentos_existentes) + 1
-
-    fixture = db.scalar(
-        select(PagamentoMockFixture).where(
-            PagamentoMockFixture.pedido_id == pedido_id,
-            PagamentoMockFixture.tentativa_numero == tentativa_numero,
-        )
-    )
-
-    quantidades_por_produto = {}
-
-    for item in itens:
-        quantidades_por_produto[item.produto_unidade_id] = (
-            quantidades_por_produto.get(item.produto_unidade_id, 0)
-            + item.quantidade
-        )
-
-    estoques = {}
-
-    for produto_unidade_id, quantidade_necessaria in (
-        quantidades_por_produto.items()
-    ):
-        estoque = db.scalar(
-            select(EstoqueProdutoUnidade).where(
-                EstoqueProdutoUnidade.produto_unidade_id
-                == produto_unidade_id
-            )
-        )
-
-        if estoque is None:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=(
-                    f"Nao ha estoque cadastrado para o produto "
-                    f"{produto_unidade_id}."
-                ),
-            )
-
-        disponivel = estoque.quantidade_fisica - estoque.quantidade_reservada
-
-        if disponivel < quantidade_necessaria:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=(
-                    f"Estoque insuficiente para o produto "
-                    f"{produto_unidade_id}."
-                ),
-            )
-
-        estoques[produto_unidade_id] = estoque
-
-    try:
-        for item in itens:
-            estoque = estoques[item.produto_unidade_id]
-            estoque.quantidade_reservada += item.quantidade
-
-            db.add(
-                MovimentacaoEstoque(
-                    produto_unidade_id=item.produto_unidade_id,
-                    tipo=TipoMovimentacaoEstoque.RESERVA,
-                    origem=OrigemMovimentacaoEstoque.AUTOMATICA,
-                    quantidade=item.quantidade,
-                    pedido_id=pedido_id,
-                    item_pedido_id=item.id,
-                )
-            )
-
-        resultado = (
-            fixture.resultado
-            if fixture is not None
-            else ResultadoPagamentoMock.APROVADO
-        )
-
-        status_pagamento = StatusPagamento(resultado.value)
-
-        pagamento = Pagamento(
-            pedido_id=pedido_id,
-            status=status_pagamento,
-            valor=pedido.total,
-            referencia_externa=(
-                f"MOCK-PEDIDO-{pedido_id}-TENTATIVA-{tentativa_numero}"
-            ),
-        )
-
-        db.add(pagamento)
-
-        if status_pagamento == StatusPagamento.APROVADO:
-            pedido.status = StatusPedido.CONFIRMADO
-        else:
-            for item in itens:
-                estoque = estoques[item.produto_unidade_id]
-                estoque.quantidade_reservada -= item.quantidade
-
-                db.add(
-                    MovimentacaoEstoque(
-                        produto_unidade_id=item.produto_unidade_id,
-                        tipo=TipoMovimentacaoEstoque.LIBERACAO_RESERVA,
-                        origem=OrigemMovimentacaoEstoque.AUTOMATICA,
-                        quantidade=item.quantidade,
-                        pedido_id=pedido_id,
-                        item_pedido_id=item.id,
-                    )
-                )
-
-        db.commit()
-        db.refresh(pagamento)
-        db.refresh(pedido)
-
-    except Exception:
-        db.rollback()
-        raise
-
-    return {
-        "pedido_id": pedido_id,
-        "tentativa_numero": tentativa_numero,
-        "pagamento_id": pagamento.id,
-        "status_pagamento": pagamento.status.value,
-        "status_pedido": pedido.status.value,
-        "valor": pagamento.valor,
-        "referencia_externa": pagamento.referencia_externa,
-    }
+            detail=str(erro),
+        ) from erro
 
 @router.post(
     "/unidades/{unidade_id}/pedidos/{pedido_id}/preparar",
@@ -397,108 +172,28 @@ def iniciar_preparo(
         exigir_perfil("GERENTE", "COZINHA")
     ),
 ):
-    pedido = db.get(Pedido, pedido_id)
-
-    if pedido is None or pedido.unidade_id != unidade_id:
+    try:
+        return iniciar_preparo_use_case(
+            db=db,
+            unidade_id=unidade_id,
+            pedido_id=pedido_id,
+        )
+    except PedidoPreparoNaoEncontrado as erro:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="Pedido nao encontrado nesta unidade.",
-        )
-
-    if pedido.status != StatusPedido.CONFIRMADO:
+            detail=str(erro),
+        ) from erro
+    except (
+            PedidoNaoConfirmado,
+            PagamentoNaoAprovado,
+            PedidoPreparoSemItens,
+            ReservaEstoqueInsuficiente,
+    ) as erro:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Somente pedidos confirmados podem iniciar o preparo.",
-        )
+            detail=str(erro),
+        ) from erro
 
-    pagamento_aprovado = db.scalar(
-        select(Pagamento).where(
-            Pagamento.pedido_id == pedido_id,
-            Pagamento.status == StatusPagamento.APROVADO,
-        )
-    )
-
-    if pagamento_aprovado is None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="O pedido nao possui pagamento aprovado.",
-        )
-
-    itens = db.scalars(
-        select(ItemPedido).where(ItemPedido.pedido_id == pedido_id)
-    ).all()
-
-    if not itens:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="O pedido nao possui itens.",
-        )
-
-    quantidades_por_produto = {}
-
-    for item in itens:
-        quantidades_por_produto[item.produto_unidade_id] = (
-            quantidades_por_produto.get(item.produto_unidade_id, 0)
-            + item.quantidade
-        )
-
-    estoques = {}
-
-    for produto_unidade_id, quantidade_necessaria in (
-        quantidades_por_produto.items()
-    ):
-        estoque = db.scalar(
-            select(EstoqueProdutoUnidade).where(
-                EstoqueProdutoUnidade.produto_unidade_id
-                == produto_unidade_id
-            )
-        )
-
-        if (
-            estoque is None
-            or estoque.quantidade_reservada < quantidade_necessaria
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=(
-                    f"A reserva de estoque do produto "
-                    f"{produto_unidade_id} esta insuficiente."
-                ),
-            )
-
-        estoques[produto_unidade_id] = estoque
-
-    try:
-        for item in itens:
-            estoque = estoques[item.produto_unidade_id]
-            estoque.quantidade_fisica -= item.quantidade
-            estoque.quantidade_reservada -= item.quantidade
-
-            db.add(
-                MovimentacaoEstoque(
-                    produto_unidade_id=item.produto_unidade_id,
-                    tipo=TipoMovimentacaoEstoque.BAIXA_DEFINITIVA,
-                    origem=OrigemMovimentacaoEstoque.AUTOMATICA,
-                    quantidade=item.quantidade,
-                    pedido_id=pedido_id,
-                    item_pedido_id=item.id,
-                )
-            )
-
-        pedido.status = StatusPedido.EM_PREPARO
-
-        db.commit()
-        db.refresh(pedido)
-
-    except Exception:
-        db.rollback()
-        raise
-
-    return {
-        "pedido_id": pedido.id,
-        "status": pedido.status.value,
-        "mensagem": "Pedido encaminhado para preparo.",
-    }
 
 @router.post(
     "/unidades/{unidade_id}/pedidos/{pedido_id}/pronto",
@@ -625,181 +320,20 @@ def cancelar_pedido(
         exigir_perfil("GERENTE", "ATENDENTE")
     ),
 ):
-    pedido = db.get(Pedido, pedido_id)
-
-    if pedido is None or pedido.unidade_id != unidade_id:
+    try:
+        return cancelar_pedido_use_case(
+            db=db,
+            unidade_id=unidade_id,
+            pedido_id=pedido_id,
+            usuario_id=usuario_autorizado.id,
+        )
+    except PedidoCancelamentoNaoEncontrado as erro:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="Pedido nao encontrado nesta unidade.",
-        )
-
-    estados_cancelaveis = {
-        StatusPedido.AGUARDANDO_PAGAMENTO,
-        StatusPedido.CONFIRMADO,
-    }
-
-    if pedido.status not in estados_cancelaveis:
+            detail=str(erro),
+        ) from erro
+    except ErroCancelamentoPedido as erro:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=(
-                "Somente pedidos aguardando pagamento ou confirmados "
-                "podem ser cancelados antes do preparo."
-            ),
-        )
-
-    pagamentos_aprovados = db.scalars(
-        select(Pagamento).where(
-            Pagamento.pedido_id == pedido_id,
-            Pagamento.status == StatusPagamento.APROVADO,
-        )
-    ).all()
-
-    if (
-        pedido.status == StatusPedido.CONFIRMADO
-        and len(pagamentos_aprovados) != 1
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=(
-                "O pedido confirmado precisa ter exatamente um pagamento "
-                "aprovado para realizar o estorno simulado."
-            ),
-        )
-
-    movimentos = db.scalars(
-        select(MovimentacaoEstoque).where(
-            MovimentacaoEstoque.pedido_id == pedido_id
-        )
-    ).all()
-
-    reserva_pendente_por_produto = {}
-
-    for movimento in movimentos:
-        produto_id = movimento.produto_unidade_id
-
-        if movimento.tipo == TipoMovimentacaoEstoque.RESERVA:
-            reserva_pendente_por_produto[produto_id] = (
-                reserva_pendente_por_produto.get(produto_id, 0)
-                + movimento.quantidade
-            )
-
-        elif movimento.tipo in {
-            TipoMovimentacaoEstoque.LIBERACAO_RESERVA,
-            TipoMovimentacaoEstoque.BAIXA_DEFINITIVA,
-        }:
-            reserva_pendente_por_produto[produto_id] = (
-                reserva_pendente_por_produto.get(produto_id, 0)
-                - movimento.quantidade
-            )
-
-    reservas_a_liberar = {
-        produto_id: quantidade
-        for produto_id, quantidade in reserva_pendente_por_produto.items()
-        if quantidade > 0
-    }
-
-    if pedido.status == StatusPedido.CONFIRMADO:
-        itens = db.scalars(
-            select(ItemPedido).where(ItemPedido.pedido_id == pedido_id)
-        ).all()
-
-        quantidades_do_pedido = {}
-
-        for item in itens:
-            quantidades_do_pedido[item.produto_unidade_id] = (
-                quantidades_do_pedido.get(item.produto_unidade_id, 0)
-                + item.quantidade
-            )
-
-        if reservas_a_liberar != quantidades_do_pedido:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=(
-                    "A reserva de estoque do pedido nao corresponde aos itens; "
-                    "o cancelamento foi interrompido."
-                ),
-            )
-
-    estoques = {}
-
-    for produto_id, quantidade_a_liberar in reservas_a_liberar.items():
-        estoque = db.scalar(
-            select(EstoqueProdutoUnidade).where(
-                EstoqueProdutoUnidade.produto_unidade_id == produto_id
-            )
-        )
-
-        if (
-            estoque is None
-            or estoque.quantidade_reservada < quantidade_a_liberar
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=(
-                    f"A reserva de estoque do produto {produto_id} "
-                    "nao pode ser liberada."
-                ),
-            )
-
-        estoques[produto_id] = estoque
-
-    try:
-        for produto_id, quantidade_a_liberar in reservas_a_liberar.items():
-            estoque = estoques[produto_id]
-            estoque.quantidade_reservada -= quantidade_a_liberar
-
-            db.add(
-                MovimentacaoEstoque(
-                    produto_unidade_id=produto_id,
-                    tipo=TipoMovimentacaoEstoque.LIBERACAO_RESERVA,
-                    origem=OrigemMovimentacaoEstoque.AUTOMATICA,
-                    quantidade=quantidade_a_liberar,
-                    pedido_id=pedido_id,
-                )
-            )
-
-        if pagamentos_aprovados:
-            pagamentos_aprovados[0].status = StatusPagamento.ESTORNADO
-            detalhe_auditoria = (
-                "Pedido cancelado antes do preparo; "
-                "estorno simulado do pagamento aprovado."
-            )
-        else:
-            detalhe_auditoria = (
-                "Pedido cancelado antes do pagamento; "
-                "nenhum estorno foi necessário."
-            )
-
-        pedido.status = StatusPedido.CANCELADO
-
-        db.add(
-            RegistroAuditoria(
-                usuario_id=usuario_autorizado.id,
-                unidade_id=unidade_id,
-                acao="CANCELAMENTO_PEDIDO",
-                entidade="Pedido",
-                entidade_id=str(pedido_id),
-                detalhes=detalhe_auditoria,
-            )
-        )
-
-        db.commit()
-        db.refresh(pedido)
-
-        if pagamentos_aprovados:
-            db.refresh(pagamentos_aprovados[0])
-
-    except Exception:
-        db.rollback()
-        raise
-
-    return {
-        "pedido_id": pedido.id,
-        "status_pedido": pedido.status.value,
-        "status_pagamento": (
-            pagamentos_aprovados[0].status.value
-            if pagamentos_aprovados
-            else None
-        ),
-        "mensagem": "Pedido cancelado. O estorno, se aplicável, e simulado.",
-    }
+            detail=str(erro),
+        ) from erro

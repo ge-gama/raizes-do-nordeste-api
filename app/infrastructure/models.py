@@ -50,6 +50,13 @@ class ResultadoPagamentoMock(str, Enum):
     RECUSADO = "RECUSADO"
     FALHA = "FALHA"
 
+class CanalPedido(str, Enum):
+    APP = "APP"
+    WEB = "WEB"
+    TOTEM = "TOTEM"
+    BALCAO = "BALCAO"
+    PICKUP = "PICKUP"
+
 
 class Unidade(Base):
     __tablename__ = "unidades"
